@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FittsLab</title>
+<style>
+  :root{--bg:#111316;--panel:#1a1d22;--line:#2c3038;--text:#e8e6e1;--muted:#9aa0a8;--target:#f2b866;--done:#4a4f58;--ok:#7fc8a9;--bad:#e2725b}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+  #app{display:grid;grid-template-columns:1fr 320px;height:100%}
+  canvas{display:block;width:100%;height:100%;cursor:crosshair}
+  aside{background:var(--panel);border-left:1px solid var(--line);padding:18px;overflow:auto;display:flex;flex-direction:column;gap:14px}
+  h1{font-size:18px;margin:0} h1 span{color:var(--target)}
+  p{margin:0;color:var(--muted);font-size:13.5px}
+  label{font-size:13px;color:var(--muted);display:grid;gap:4px}
+  input,select{background:#0f1114;color:var(--text);border:1px solid var(--line);border-radius:6px;padding:7px}
+  button{background:var(--target);color:#111;border:0;border-radius:6px;padding:9px 12px;font-weight:600;cursor:pointer}
+  button.ghost{background:transparent;color:var(--text);border:1px solid var(--line)}
+  table{width:100%;border-collapse:collapse;font:12.5px ui-monospace,Consolas,monospace}
+  td,th{padding:4px 3px;border-bottom:1px solid var(--line);text-align:right} th:first-child,td:first-child{text-align:left}
+  .big{font:600 26px ui-monospace,Consolas,monospace;color:var(--target)}
+  #msg{position:absolute;left:0;right:320px;top:40%;text-align:center;font-size:18px;pointer-events:none}
+  @media (max-width:800px){#app{grid-template-columns:1fr;grid-template-rows:60% 40%}#msg{right:0}}
+</style>
+</head>
+<body>
+<div id="app">
+  <div style="position:relative"><canvas id="c"></canvas><div id="msg">Press <b>Start</b>, then click the highlighted target as fast and accurately as you can.</div></div>
+  <aside>
+    <div><h1>Fitts<span>Lab</span></h1><p>ISO 9241-9 multi-directional pointing task. Measures movement time, errors, effective width and throughput.</p></div>
+    <label>Participant <input id="pid" value="P01"></label>
+    <label>Device <select id="device"><option>mouse</option><option>touchpad</option><option>touch</option><option>pen</option><option>vr-controller</option></select></label>
+    <label>Targets per circle <input id="n" type="number" value="13" min="5" max="25" step="2"></label>
+    <p>Conditions: amplitudes 250 / 450 px × widths 20 / 40 / 80 px, random order (6 blocks).</p>
+    <button id="start">Start</button>
+    <div><div class="big" id="tp">—</div><p>throughput so far (bits/s, effective)</p></div>
+    <table><thead><tr><th>A×W</th><th>ID</th><th>MT ms</th><th>err</th><th>TP</th></tr></thead><tbody id="tbl"></tbody></table>
+    <button class="ghost" id="dl">Download trials (CSV)</button>
+    <p id="info">0 trials</p>
+  </aside>
+</div>
+<script>
+(() => {
+  const cv = document.getElementById('c'), ctx = cv.getContext('2d'), $ = id => document.getElementById(id);
+  const AMPS = [250, 450], WIDTHS = [20, 40, 80];
+  let blocks = [], block = null, idx = 0, order = [], tStart = 0, from = null, trials = [], running = false, dpr = 1;
+
+  function resize(){ dpr = devicePixelRatio || 1; const r = cv.getBoundingClientRect(); cv.width = r.width * dpr; cv.height = r.height * dpr; draw(); }
+  function centre(){ return { x: cv.width / dpr / 2, y: cv.height / dpr / 2 }; }
+  function targets(b){
+    const n = b.n, c = centre(), out = [];
+    for (let i = 0; i < n; i++){ const a = 2 * Math.PI * i / n - Math.PI / 2; out.push({ x: c.x + b.A / 2 * Math.cos(a), y: c.y + b.A / 2 * Math.sin(a) }); }
+    return out;
+  }
+  // ISO order: alternate across the circle (0, n/2+.., 1, ...)
+  function isoOrder(n){ const o = []; let k = 0; for (let i = 0; i < n; i++){ o.push(k); k = (k + Math.floor(n / 2) + 1) % n; } return o.concat([o[0]]); }
+  function shuffle(a){ for (let i = a.length - 1; i > 0; i--){ const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
+
+  function draw(){
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    if (!block) return;
+    const ts = targets(block), cur = order[idx];
+    ts.forEach((t, i) => { ctx.beginPath(); ctx.arc(t.x, t.y, block.W / 2, 0, Math.PI * 2); ctx.fillStyle = i === cur ? '#f2b866' : '#2a2e35'; ctx.fill(); });
+  }
+  function startBlock(){
+    if (!blocks.length){ running = false; $('msg').textContent = 'Done. Download your trials and run the analysis script.'; $('msg').hidden = false; block = null; draw(); return; }
+    block = blocks.shift(); order = isoOrder(block.n); idx = 0; from = null; draw();
+  }
+  cv.addEventListener('pointerdown', e => {
+    if (!running || !block) return;
+    const r = cv.getBoundingClientRect(), p = { x: e.clientX - r.left, y: e.clientY - r.top };
+    const ts = targets(block), tgt = ts[order[idx]];
+    const now = performance.now();
+    if (idx === 0){ tStart = now; from = p; idx = 1; draw(); return; }      // first click only starts the sequence
+    const prev = ts[order[idx - 1]];
+    // projection of the selection point on the task axis (for effective width)
+    const ax = tgt.x - prev.x, ay = tgt.y - prev.y, len = Math.hypot(ax, ay);
+    const dx = ((p.x - tgt.x) * ax + (p.y - tgt.y) * ay) / len;
+    const hit = Math.hypot(p.x - tgt.x, p.y - tgt.y) <= block.W / 2;
+    const ae = Math.hypot(p.x - from.x, p.y - from.y);
+    trials.push({ participant: $('pid').value, device: $('device').value, A: block.A, W: block.W, trial: idx, mt_ms: +(now - tStart).toFixed(1), hit: hit ? 1 : 0, dx: +dx.toFixed(2), ae: +ae.toFixed(2) });
+    tStart = now; from = p; idx++;
+    $('info').textContent = `${trials.length} trials`; summary();
+    if (idx >= order.length) startBlock(); else draw();
+  });
+  function summary(){
+    const groups = {};
+    trials.forEach(t => (groups[`${t.A}×${t.W}`] ||= []).push(t));
+    let rows = '', tps = [];
+    Object.entries(groups).forEach(([k, g]) => {
+      const [A, W] = k.split('×').map(Number), mt = g.reduce((s, t) => s + t.mt_ms, 0) / g.length;
+      const m = g.reduce((s, t) => s + t.dx, 0) / g.length, sd = Math.sqrt(g.reduce((s, t) => s + (t.dx - m) ** 2, 0) / Math.max(1, g.length - 1));
+      const ae = g.reduce((s, t) => s + t.ae, 0) / g.length, we = 4.133 * sd;
+      const ide = Math.log2(ae / Math.max(we, 1) + 1), tp = ide / (mt / 1000);
+      tps.push(tp);
+      rows += `<tr><td>${k}</td><td>${Math.log2(A / W + 1).toFixed(2)}</td><td>${mt.toFixed(0)}</td><td>${(100 * (1 - g.reduce((s, t) => s + t.hit, 0) / g.length)).toFixed(0)}%</td><td>${tp.toFixed(2)}</td></tr>`;
+    });
+    $('tbl').innerHTML = rows;
+    $('tp').textContent = tps.length ? (tps.reduce((a, b) => a + b, 0) / tps.length).toFixed(2) : '—';
+  }
+  $('start').onclick = () => {
+    const n = +$('n').value | 1; trials = []; $('tbl').innerHTML = ''; $('tp').textContent = '—';
+    blocks = shuffle(AMPS.flatMap(A => WIDTHS.map(W => ({ A, W, n })))); running = true; $('msg').hidden = true; startBlock();
+  };
+  $('dl').onclick = () => {
+    if (!trials.length) return;
+    const head = Object.keys(trials[0]).join(','), csv = [head, ...trials.map(t => Object.values(t).join(','))].join('\n');
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+    a.download = `fitts_${$('pid').value}_${$('device').value}.csv`; a.click();
+  };
+  addEventListener('resize', resize); resize();
+})();
+</script>
+</body>
+</html>
